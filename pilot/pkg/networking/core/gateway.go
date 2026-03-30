@@ -27,6 +27,7 @@ import (
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	statefulsession "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/stateful_session/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	udpproxyv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/udp/udp_proxy/v3"
 	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"github.com/hashicorp/go-multierror"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -44,7 +45,6 @@ import (
 	"istio.io/istio/pilot/pkg/networking/util"
 	"istio.io/istio/pilot/pkg/util/protoconv"
 	"istio.io/istio/pkg/config"
-	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/gateway"
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/protocol"
@@ -128,6 +128,7 @@ func (configgen *ConfigGeneratorImpl) buildGatewayListeners(builder *ListenerBui
 	errs := istiomultierror.New()
 	// Mutable objects keyed by listener name so that we can build listeners at the end.
 	mutableopts := make(map[string]mutableListenerOpts)
+	udpListeners := make([]*listener.Listener, 0)
 	proxyConfig := builder.node.Metadata.ProxyConfigOrDefault(builder.push.Mesh.DefaultConfig)
 	// listener port -> host/bind
 	tlsHostsByPort := map[uint32]map[string]string{}
@@ -157,6 +158,7 @@ func (configgen *ConfigGeneratorImpl) buildGatewayListeners(builder *ListenerBui
 		transportToServers := map[istionetworking.TransportProtocol]map[model.ServerPort]*model.MergedServers{
 			istionetworking.TransportProtocolTCP:  mergedGateway.MergedServers,
 			istionetworking.TransportProtocolQUIC: mergedGateway.MergedQUICTransportServers,
+			istionetworking.TransportProtocolUDP:  mergedGateway.MergedUDPTransportServers,
 		}
 
 		for transport, gwServers := range transportToServers {
@@ -165,7 +167,7 @@ func (configgen *ConfigGeneratorImpl) buildGatewayListeners(builder *ListenerBui
 				continue
 			}
 
-			needPROXYProtocol := transport != istionetworking.TransportProtocolQUIC &&
+			needPROXYProtocol := transport == istionetworking.TransportProtocolTCP &&
 				proxyConfig.GetGatewayTopology().GetProxyProtocol() != nil
 
 			// on a given port, we can either have plain text HTTP servers or
@@ -196,6 +198,11 @@ func (configgen *ConfigGeneratorImpl) buildGatewayListeners(builder *ListenerBui
 				// have to be the case (it is just the most common case now, in the future
 				// we will support more cases)
 				configgen.buildGatewayHTTP3FilterChains(builder, serversForPort, mergedGateway, proxyConfig, opts)
+			case istionetworking.TransportProtocolUDP:
+				if udpListener := builder.buildGatewayUDPListener(serversForPort, bind, extraBind, int(port.Number), mergedGateway); udpListener != nil {
+					udpListeners = append(udpListeners, udpListener)
+				}
+				continue
 			}
 
 			if mopts, exists := mutableopts[lname]; !exists {
@@ -226,7 +233,9 @@ func (configgen *ConfigGeneratorImpl) buildGatewayListeners(builder *ListenerBui
 		log.Info(err.Error())
 	}
 
-	if len(mutableopts) == 0 {
+	listeners = append(listeners, udpListeners...)
+
+	if len(mutableopts) == 0 && len(udpListeners) == 0 {
 		log.Warnf("gateway has zero listeners for node %v", builder.node.ID)
 		return builder
 	}
@@ -250,25 +259,21 @@ func (configgen *ConfigGeneratorImpl) buildGatewayTCPBasedFilterChains(
 	mergedGateway *model.MergedGateway,
 	tlsHostsByPort map[uint32]map[string]string,
 ) {
-	// Add network level extension filters if any configured.
-	trafficExtensions := builder.push.TrafficExtensionsByListenerInfo(builder.node, model.ListenerInfo{
+	// Add network level WASM filters if any configured.
+	wasm := builder.push.WasmPluginsByListenerInfo(builder.node, model.WasmPluginListenerInfo{
 		Port:  opts.port,
 		Class: istionetworking.ListenerClassGateway,
-	}, model.FilterChainTypeNetwork)
+	}, model.WasmPluginTypeNetwork)
 	if p.IsHTTP() {
 		// We have a list of HTTP servers on this port. Build a single listener for the server port.
 		port := &networking.Port{Number: port.Number, Protocol: port.Protocol}
 		httpFilterChainOpts := configgen.createGatewayHTTPFilterChainOpts(builder.node, port, nil, serversForPort.RouteName,
 			proxyConfig, istionetworking.ListenerProtocolTCP, builder.push)
 		// In HTTP, we need to have RBAC, etc. upfront so that they can enforce policies immediately
-		httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-			httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_AUTHN)
-		httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-			httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_AUTHZ)
-		httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-			httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_STATS)
-		httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-			httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_UNSPECIFIED)
+		httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_AUTHN)
+		httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_AUTHZ)
+		httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_STATS)
+		httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_UNSPECIFIED_PHASE)
 		opts.filterChainOpts = []*filterChainOpts{httpFilterChainOpts}
 	} else {
 		// build http connection manager with TLS context, for HTTPS servers using simple/mutual TLS
@@ -283,14 +288,10 @@ func (configgen *ConfigGeneratorImpl) buildGatewayTCPBasedFilterChains(
 				httpFilterChainOpts := configgen.createGatewayHTTPFilterChainOpts(builder.node, server.Port, server,
 					routeName, proxyConfig, istionetworking.TransportProtocolTCP, builder.push)
 				// In HTTP, we need to have RBAC, etc. upfront so that they can enforce policies immediately
-				httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-					httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_AUTHN)
-				httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-					httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_AUTHZ)
-				httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-					httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_STATS)
-				httpFilterChainOpts.networkFilters = extension.PopAppendNetworkTrafficExtension(
-					httpFilterChainOpts.networkFilters, trafficExtensions, extensions.TrafficExtension_UNSPECIFIED)
+				httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_AUTHN)
+				httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_AUTHZ)
+				httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_STATS)
+				httpFilterChainOpts.networkFilters = extension.PopAppendNetwork(httpFilterChainOpts.networkFilters, wasm, extensions.PluginPhase_UNSPECIFIED_PHASE)
 				opts.filterChainOpts = append(opts.filterChainOpts, httpFilterChainOpts)
 			} else {
 				// we are building a network filter chain (no http connection manager) for this filter chain
@@ -332,6 +333,8 @@ func getListenerName(bind string, port int, transport istionetworking.TransportP
 		return bind + "_" + strconv.Itoa(port)
 	case istionetworking.TransportProtocolQUIC:
 		return "udp_" + bind + "_" + strconv.Itoa(port)
+	case istionetworking.TransportProtocolUDP:
+		return "udp_raw_" + bind + "_" + strconv.Itoa(port)
 	}
 	return "unknown"
 }
@@ -846,7 +849,7 @@ func (lb *ListenerBuilder) createGatewayTCPFilterChainOpts(
 // buildGatewayNetworkFiltersFromTCPRoutes builds tcp proxy routes for all VirtualServices with TCP blocks.
 // It first obtains all virtual services bound to the set of Gateways for this workload, filters them by this
 // server's port and hostnames, and produces network filters for each destination from the filtered services.
-func (lb *ListenerBuilder) buildGatewayNetworkFiltersFromTCPRoutes(server *networking.Server, gatewayName string) []*listener.Filter {
+func (lb *ListenerBuilder) buildGatewayNetworkFiltersFromTCPRoutes(server *networking.Server, gateway string) []*listener.Filter {
 	port := &model.Port{
 		Name:     server.Port.Name,
 		Port:     int(server.Port.Number),
@@ -858,11 +861,10 @@ func (lb *ListenerBuilder) buildGatewayNetworkFiltersFromTCPRoutes(server *netwo
 		gatewayServerHosts.Insert(host.Name(hostname))
 	}
 
-	virtualServices := lb.push.VirtualServicesForGateway(lb.node.ConfigNamespace, gatewayName)
+	virtualServices := lb.push.VirtualServicesForGateway(lb.node.ConfigNamespace, gateway)
 	if len(virtualServices) == 0 {
-		log.Warnf("no virtual service bound to gateway: %v", gatewayName)
+		log.Warnf("no virtual service bound to gateway: %v", gateway)
 	}
-
 	for _, v := range virtualServices {
 		vsvc := v.Spec.(*networking.VirtualService)
 		// We have two cases here:
@@ -879,29 +881,98 @@ func (lb *ListenerBuilder) buildGatewayNetworkFiltersFromTCPRoutes(server *netwo
 		// For the moment, there can be only one match that succeeds
 		// based on the match port/server port and the gateway name
 		for _, tcp := range vsvc.Tcp {
-			if l4MultiMatch(tcp.Match, server, gatewayName) {
+			if l4MultiMatch(tcp.Match, server, gateway) {
 				includeMx := server.GetTls().GetMode() == networking.ServerTLSSettings_ISTIO_MUTUAL
 				return lb.buildOutboundNetworkFilters(tcp.Route, port, v.Meta, includeMx)
 			}
 		}
+	}
 
-		// Fallback to TLS blocks for TLSRoute with TLS termination.
-		// TLSRoute-sourced VirtualServices always have Tls blocks (not Tcp blocks),
-		// so we need to handle them here when the server is in terminate mode.
-		if parentName, ok := v.Annotations[constants.InternalParentNames]; ok &&
-			strings.HasPrefix(parentName, "TLSRoute/") &&
-			!gateway.IsPassThroughServer(server) {
-			includeMx := server.GetTls().GetMode() == networking.ServerTLSSettings_ISTIO_MUTUAL
-			for _, tls := range vsvc.Tls {
-				for _, match := range tls.Match {
-					if l4SingleMatch(convertTLSMatchToL4Match(match), server, gatewayName) {
-						return lb.buildOutboundNetworkFilters(tls.Route, port, v.Meta, includeMx)
-					}
-				}
+	return nil
+}
+
+// buildGatewayUDPListener builds a UDP listener with a UDP proxy listener filter.
+func (lb *ListenerBuilder) buildGatewayUDPListener(
+	serversForPort *model.MergedServers,
+	bind string,
+	extraBind []string,
+	port int,
+	mergedGateway *model.MergedGateway,
+) *listener.Listener {
+	var udpListenerFilter *listener.ListenerFilter
+	for _, server := range serversForPort.Servers {
+		gatewayName := mergedGateway.GatewayNameForServer[server]
+		if lf := lb.buildUDPProxyListenerFilter(server, gatewayName); lf != nil {
+			udpListenerFilter = lf
+			break // UDPRoute spec: only one route per listener
+		}
+	}
+	if udpListenerFilter == nil {
+		log.Warnf("buildGatewayUDPListener: no UDP proxy filter for port %d", port)
+		return nil
+	}
+
+	lname := getListenerName(bind, port, istionetworking.TransportProtocolUDP)
+	log.Debugf("buildGatewayListener: building UDP listener %s", lname)
+
+	res := &listener.Listener{
+		Name:             lname,
+		TrafficDirection: core.TrafficDirection_OUTBOUND,
+		Address:          util.BuildNetworkAddress(bind, uint32(port), istionetworking.TransportProtocolUDP),
+		UdpListenerConfig: &listener.UdpListenerConfig{
+			DownstreamSocketConfig: &core.UdpSocketConfig{},
+		},
+		ListenerFilters: []*listener.ListenerFilter{udpListenerFilter},
+	}
+	if features.EnableDualStack && len(extraBind) > 0 {
+		res.AdditionalAddresses = util.BuildAdditionalAddresses(extraBind, uint32(port))
+		for _, additionalAddress := range res.AdditionalAddresses {
+			additionalAddress.GetAddress().GetSocketAddress().Protocol = core.SocketAddress_UDP
+		}
+	}
+	return res
+}
+
+func (lb *ListenerBuilder) buildUDPProxyListenerFilter(server *networking.Server, gatewayName string) *listener.ListenerFilter {
+	port := &model.Port{
+		Name:     server.Port.Name,
+		Port:     int(server.Port.Number),
+		Protocol: protocol.Parse(server.Port.Protocol),
+	}
+	for _, v := range lb.push.VirtualServicesForGateway(lb.node.ConfigNamespace, gatewayName) {
+		vsvc := v.Spec.(*networking.VirtualService)
+		for _, udp := range vsvc.Udp {
+			if l4MultiMatch(udp.Match, server, gatewayName) {
+				return lb.buildUDPProxyConfig(udp.Route, port, v.Meta)
 			}
 		}
 	}
 	return nil
+}
+
+// buildUDPProxyConfig builds the Envoy UDP proxy listener filter config.
+func (lb *ListenerBuilder) buildUDPProxyConfig(
+	routes []*networking.RouteDestination,
+	port *model.Port,
+	configMeta config.Meta,
+) *listener.ListenerFilter {
+	if len(routes) == 0 {
+		return nil
+	}
+	service := lb.push.ServiceForHostname(lb.node, host.Name(routes[0].Destination.Host))
+	clusterName := istio_route.GetDestinationCluster(routes[0].Destination, service, port.Port)
+	statPrefix := configMeta.Name + "." + configMeta.Namespace
+
+	udpProxy := &udpproxyv3.UdpProxyConfig{
+		StatPrefix: statPrefix,
+		RouteSpecifier: &udpproxyv3.UdpProxyConfig_Cluster{
+			Cluster: clusterName,
+		},
+	}
+	return &listener.ListenerFilter{
+		Name:       wellknown.UDPProxy,
+		ConfigType: &listener.ListenerFilter_TypedConfig{TypedConfig: protoconv.MessageToAny(udpProxy)},
+	}
 }
 
 // buildGatewayNetworkFiltersFromTLSRoutes builds tcp proxy routes for all VirtualServices with TLS blocks.

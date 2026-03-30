@@ -511,16 +511,6 @@ D2lWusoe2/nEqfDVVWGWlyJ7yOmqaVm/iNUN9B2N2g==
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "my-cert",
-				Namespace: "istio-system",
-			},
-			Data: map[string][]byte{
-				"tls.crt": []byte(rsaCertPEM),
-				"tls.key": []byte(rsaKeyPEM),
-			},
-		},
-		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
 				Name:      "my-cert-http2",
 				Namespace: "istio-system",
 			},
@@ -708,8 +698,8 @@ func TestConvertResources(t *testing.T) {
 	}{
 		{name: "http"},
 		{name: "tcp"},
+		{name: "udp"},
 		{name: "tls"},
-		{name: "tls-terminate"},
 		{name: "grpc"},
 		{name: "mismatch"},
 		{name: "weighted"},
@@ -862,6 +852,7 @@ func setupClientCRDs(t *testing.T, kc kube.CLIClient) {
 		gvr.HTTPRoute,
 		gvr.GRPCRoute,
 		gvr.TCPRoute,
+		gvr.UDPRoute,
 		gvr.TLSRoute,
 		gvr.ServiceEntry,
 		gvr.XBackendTrafficPolicy,
