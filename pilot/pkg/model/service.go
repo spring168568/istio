@@ -42,6 +42,7 @@ import (
 	"istio.io/api/label"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/serviceregistry/provider"
+	netutil "istio.io/istio/pilot/pkg/util/network"
 	"istio.io/istio/pilot/pkg/util/protoconv"
 	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config/constants"
@@ -958,7 +959,6 @@ type ServiceDiscovery interface {
 	// Kubernetes Multi-Cluster Services (MCS) ServiceExport API. Only applies to services in
 	// Kubernetes clusters.
 	MCSServices() []MCSServiceInfo
-	AmbientIndexes
 }
 
 type AmbientIndexes interface {
@@ -1356,7 +1356,7 @@ const (
 	WaypointPolicyReasonTargetNotFound   = "TargetNotFound"
 )
 
-// impl pilot/pkg/serviceregistry/kube/controller/ambient/statusqueue/StatusWriter
+// impl pilot/pkg/serviceregistry/ambient/statusqueue/StatusWriter
 func (i WaypointPolicyStatus) GetStatusTarget() TypedObject {
 	return i.Source
 }
@@ -1457,7 +1457,7 @@ type WorkloadAuthorization struct {
 	Binding PolicyBindingStatus
 }
 
-// impl pilot/pkg/serviceregistry/kube/controller/ambient/statusqueue/StatusWriter
+// impl pilot/pkg/serviceregistry/ambient/statusqueue/StatusWriter
 func (i WorkloadAuthorization) GetStatusTarget() TypedObject {
 	return i.Source
 }
@@ -1703,7 +1703,7 @@ func (s *Service) GetAddressForProxy(node *Proxy) string {
 	if node.Metadata != nil {
 		if node.Metadata.ClusterID != "" {
 			addresses := s.ClusterVIPs.GetAddressesFor(node.Metadata.ClusterID)
-			addresses = filterAddresses(addresses, node.SupportsIPv4(), node.SupportsIPv6())
+			addresses = netutil.FilterAddressesByIPFamily(addresses, node.SupportsIPv4(), node.SupportsIPv6())
 			if len(addresses) > 0 {
 				return addresses[0]
 			}
@@ -1781,12 +1781,11 @@ func nodeUsesAutoallocatedIPs(node *Proxy) bool {
 }
 
 func (s *Service) getAllAddressesForProxy(node *Proxy) []string {
-	addresses := []string{}
+	var addresses []string
 	if node.Metadata != nil && node.Metadata.ClusterID != "" {
 		addresses = s.ClusterVIPs.GetAddressesFor(node.Metadata.ClusterID)
 	}
 	if len(addresses) == 0 && nodeUsesAutoallocatedIPs(node) {
-		// The criteria to use AutoAllocated addresses is met so we should go ahead and use them if they are populated
 		if s.AutoAllocatedIPv4Address != "" {
 			addresses = append(addresses, s.AutoAllocatedIPv4Address)
 		}
@@ -1795,80 +1794,31 @@ func (s *Service) getAllAddressesForProxy(node *Proxy) []string {
 		}
 	}
 	if (!features.EnableDualStack && !features.EnableAmbient) || node.GetIPMode() != Dual {
-		addresses = filterAddresses(addresses, node.SupportsIPv4(), node.SupportsIPv6())
+		addresses = netutil.FilterAddressesByIPFamily(addresses, node.SupportsIPv4(), node.SupportsIPv6())
 	}
 	if len(addresses) > 0 {
 		return addresses
 	}
 
-	// fallback to the default address
 	if a := s.DefaultAddress; len(a) > 0 {
+		// If the service has ClusterVIPs (from a K8s service) but none for this proxy's cluster, the
+		// DefaultAddress is a remote cluster's ClusterIP. Filter it by IP family to avoid returning an
+		// unreachable address (e.g. IPv6 ClusterIP to an IPv4-only proxy).
+		//
+		// Conversely, ServiceEntries with explicit addresses have empty ClusterVIPs and rely on
+		// DefaultAddress for routing (Envoy matches on the VIP regardless of IP family), so leave them
+		// alone.
+		if s.ClusterVIPs.Len() > 0 {
+			if filtered := netutil.FilterAddressesByIPFamily(
+				[]string{a}, node.SupportsIPv4(), node.SupportsIPv6(),
+			); len(filtered) > 0 {
+				return filtered
+			}
+			return nil
+		}
 		return []string{a}
 	}
 	return nil
-}
-
-func filterAddresses(addresses []string, supportsV4, supportsV6 bool) []string {
-	if len(addresses) == 0 {
-		return nil
-	}
-
-	var ipv4Addresses []string
-	var ipv6Addresses []string
-	for _, addr := range addresses {
-		// check if an address is a CIDR range
-		if strings.Contains(addr, "/") {
-			if prefix, err := netip.ParsePrefix(addr); err != nil {
-				log.Warnf("failed to parse prefix address '%s': %s", addr, err)
-				continue
-			} else if supportsV4 && prefix.Addr().Is4() {
-				ipv4Addresses = append(ipv4Addresses, addr)
-			} else if supportsV6 && prefix.Addr().Is6() {
-				ipv6Addresses = append(ipv6Addresses, addr)
-			}
-		} else {
-			if ipAddr, err := netip.ParseAddr(addr); err != nil {
-				log.Warnf("failed to parse address '%s': %s", addr, err)
-				continue
-			} else if supportsV4 && ipAddr.Is4() {
-				ipv4Addresses = append(ipv4Addresses, addr)
-			} else if supportsV6 && ipAddr.Is6() {
-				ipv6Addresses = append(ipv6Addresses, addr)
-			}
-		}
-	}
-
-	if supportsV4 && supportsV6 {
-		firstAddrFamily := ""
-		if strings.Contains(addresses[0], "/") {
-			if prefix, err := netip.ParsePrefix(addresses[0]); err == nil {
-				if prefix.Addr().Is4() {
-					firstAddrFamily = "v4"
-				} else if prefix.Addr().Is6() {
-					firstAddrFamily = "v6"
-				}
-			}
-		} else {
-			if ipAddr, err := netip.ParseAddr(addresses[0]); err == nil {
-				if ipAddr.Is4() {
-					firstAddrFamily = "v4"
-				} else if ipAddr.Is6() {
-					firstAddrFamily = "v6"
-				}
-			}
-		}
-
-		if firstAddrFamily == "v4" {
-			return ipv4Addresses
-		} else if firstAddrFamily == "v6" {
-			return ipv6Addresses
-		}
-	}
-
-	if len(ipv4Addresses) > 0 {
-		return ipv4Addresses
-	}
-	return ipv6Addresses
 }
 
 // GetTLSModeFromEndpointLabels returns the value of the label
