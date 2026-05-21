@@ -56,7 +56,6 @@ import (
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/kube/kubetypes"
 	"istio.io/istio/pkg/log"
-	"istio.io/istio/pkg/ptr"
 	"istio.io/istio/pkg/revisions"
 	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/sets"
@@ -695,7 +694,7 @@ func (c *Controller) buildListenerFromGateway(obj *GatewayListener) *AgwResource
 	l.Protocol = protocol
 	l.Tls = tlsConfig
 
-	return ptr.Of(ToResourceForGateway(types.NamespacedName{
+	return new(ToResourceForGateway(types.NamespacedName{
 		Namespace: obj.ParentObject.Namespace,
 		Name:      obj.ParentObject.Name,
 	}, AgwListener{Listener: l}))
