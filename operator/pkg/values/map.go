@@ -510,10 +510,10 @@ func extractKV(seg string) (string, string, bool) {
 
 // getPV returns the path and value components for the given set flag string, which must be in path=value format.
 func getPV(setFlag string) (path string, value string) {
-	pv := strings.Split(setFlag, "=")
-	if len(pv) != 2 {
+	path, value, found := strings.Cut(setFlag, "=")
+	if !found {
 		return setFlag, ""
 	}
-	path, value = strings.TrimSpace(pv[0]), strings.TrimSpace(pv[1])
+	path, value = strings.TrimSpace(path), strings.TrimSpace(value)
 	return path, value
 }
