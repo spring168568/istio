@@ -155,6 +155,8 @@ message CNIConfig {
   // See https://kubernetes.io/docs/tutorials/security/apparmor/
   // https://kubernetes.io/docs/reference/labels-annotations-taints/#container-apparmor-security-beta-kubernetes-io
   google.protobuf.BoolValue useAppArmorAnnotation = 37;
+
+  MonitorConfig podMonitor = 38;
 }
 
 message CNIUsageConfig {
@@ -1008,6 +1010,8 @@ message PilotConfig {
 
   // Select a custom name for istiod's plugged-in CA CRL ConfigMap.
   string crlConfigMapName = 63;
+
+  MonitorConfig serviceMonitor = 64;
 }
 
 message PilotTaintControllerConfig {
@@ -1526,4 +1530,12 @@ message WaypointConfig {
 message NetworkPolicyConfig {
   // Controls whether default NetworkPolicy resources will be created.
   google.protobuf.BoolValue enabled = 1;
+}
+
+message MonitorConfig {
+  // Controls whether monitor is enabled
+  google.protobuf.BoolValue enabled = 1;
+
+  // Defines scrape interval for metrics
+  string interval = 2;
 }
